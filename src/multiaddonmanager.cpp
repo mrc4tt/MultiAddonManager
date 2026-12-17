@@ -44,6 +44,7 @@ CConVar<float> mm_addon_connection_timeout("mm_addon_connection_timeout", FCVAR_
 CConVar<float> mm_extra_addons_timeout("mm_extra_addons_timeout", FCVAR_NONE, "How long until clients are timed out in between connects for extra addons in seconds, requires mm_extra_addons to be used", 10.f);
 
 CConVar<bool> mm_addon_debug("mm_addon_debug", FCVAR_NONE, "Whether to print some extra debug information", false);
+CConVar<bool> mm_fix_nested_map_reload("mm_fix_nested_map_reload", FCVAR_NONE, "Whether to redirect a reload of the current workshop map that the engine resolved to one of its nested maps (e.g. <map>_skybox) back to the map itself", true);
 
 void Message(const char *msg, ...)
 {
@@ -1190,6 +1191,60 @@ KHook::Return<bool> MultiAddonManager::Hook_SendNetMessage_HLTVClient(CServerSid
 	return {KHook::Action::Supersede, Hook_SendNetMessage(pClient, pData, bufType, (SendNetMessage_t)KHook::GetOriginalFunction())};
 }
 
+// A workshop map can pack other maps inside its own map vpk, typically its 3D skybox as "maps/<map>_skybox.vpk".
+// Those only exist in the filesystem while the map is mounted. When the same workshop map is requested again
+// while it is loaded (host_workshop_map <same id>, ds_workshop_changelevel <same map>), the engine resolves the
+// request to the nested map, unmounts the workshop map, and then fails with
+// "Failed to mount world vpk file maps/<map>_skybox.vpk", leaving the server without a map.
+// Point such a request back at the map that is loaded.
+static void FixNestedMapReload(CHostStateRequest *pRequest, const std::string &currentWorkshopMap)
+{
+	if (!mm_fix_nested_map_reload.Get() || currentWorkshopMap.empty() || !GetGlobals())
+		return;
+
+	const char *pszCurrentMap = GetGlobals()->mapname.ToCStr();
+	const char *pszRequested = pRequest->m_LevelName.Get();
+
+	if (!pszCurrentMap || !pszCurrentMap[0] || !pszRequested || !pszRequested[0])
+		return;
+
+	// Only "<current map>_<something>" can be a map nested in the current one
+	size_t iCurrentLen = strlen(pszCurrentMap);
+	if (V_strnicmp(pszRequested, pszCurrentMap, iCurrentLen) || pszRequested[iCurrentLen] != '_')
+		return;
+
+	// The request must be for the workshop item that is loaded (or carry no item at all), anything else is a real map change
+	const char *pszRequestAddon = pRequest->m_Addons.Get();
+	if (pRequest->m_pKV && !V_stricmp(pRequest->m_pKV->GetName(), "map_workshop"))
+		pszRequestAddon = pRequest->m_pKV->GetString("customgamemode", "");
+
+	if (pszRequestAddon && pszRequestAddon[0] && !V_strstr(pszRequestAddon, currentWorkshopMap.c_str()))
+		return;
+
+	std::string requested = pszRequested;
+	std::string current = pszCurrentMap;
+
+	Message("Map change to '%s' is a map nested in the loaded workshop map '%s' (%s), reloading '%s' instead (request '%s', addons '%s')\n",
+		requested.c_str(), current.c_str(), currentWorkshopMap.c_str(), current.c_str(),
+		pRequest->m_pKV ? pRequest->m_pKV->GetName() : "<no kv>", pRequest->m_Addons.Get() ? pRequest->m_Addons.Get() : "");
+
+	pRequest->m_LevelName = current.c_str();
+
+	if (!pRequest->m_pKV)
+		return;
+
+	// The level name is also carried in the request's keyvalues, fix every value that holds the nested name
+	for (KeyValues *pValue = pRequest->m_pKV->GetFirstSubKey(); pValue; pValue = pValue->GetNextKey())
+	{
+		const char *pszValue = pValue->GetString(nullptr, "");
+
+		Message("  request kv: %s = '%s'\n", pValue->GetName(), pszValue);
+
+		if (!V_stricmp(pszValue, requested.c_str()))
+			pValue->SetString(nullptr, current.c_str());
+	}
+}
+
 // pMgrDoNotUse is named as such because the variable is optimized out in Windows builds and will not be passed to the function.
 // The original Windows function just uses the global singleton instead.
 KHook::Return<void> MultiAddonManager::Hook_SetPendingHostStateRequest(CHostStateMgr* pMgrDoNotUse, CHostStateRequest *pRequest)
@@ -1201,6 +1256,8 @@ KHook::Return<void> MultiAddonManager::Hook_SetPendingHostStateRequest(CHostStat
 	// The request can still be discarded or replaced, so only the addon list is built from this guess here;
 	// the current workshop map itself is set once the level actually loads (see Hook_SwitchToLoop).
 	std::string workshopMap = GetCurrentWorkshopMap();
+
+	FixNestedMapReload(pRequest, workshopMap);
 
 	if (!pRequest->m_pKV)
 	{
