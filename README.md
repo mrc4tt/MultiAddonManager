@@ -15,6 +15,7 @@ A MetaMod plugin that allows you to use multiple workshop addons at once and hav
 - `mm_cache_clients_with_addons <0/1> (default 0)` If enabled, the plugin will keep track of which addons client SteamIDs have downloaded to prevent sending them addons when they already have them (i.e. when they rejoin or the map changes).
 - `mm_cache_clients_duration <0/seconds> (default 0)` How long to cache clients' downloaded addons list, pass 0 for forever.
 - `mm_block_disconnect_messages <0/1> (default 0)` If enabled, the plugin will block *ALL* disconnect events with the "loop shutdown" reason. This will prevent disconnect chat messsages whenever someone reconnects because they're getting an addon.
+- `mm_fix_nested_map_reload <0/1> (default 1)` Some workshop maps pack other maps inside their map vpk (typically a 3D skybox as `maps/<map>_skybox.vpk`). Requesting the workshop map that is already loaded (`host_workshop_map <same id>`, `ds_workshop_changelevel <same map>`) then makes the engine start the nested map, which fails with "Failed to mount world vpk file" and leaves the server without a map. If enabled, the plugin points such a request back at the loaded map so it reloads normally.
 - `mm_addon_debug <0/1> (default 0)` Whether to print some extra debug information (mainly when clients are joining)
 
 ## Commands
